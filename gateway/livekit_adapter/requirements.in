@@ -1,0 +1,4 @@
+aiohttp==3.13.3
+livekit-agents==1.6.6
+livekit-plugins-nvidia==1.6.6
+nvidia-riva-client==2.26.0

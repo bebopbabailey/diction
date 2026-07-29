@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -527,16 +526,6 @@ func buildMux() (http.Handler, string, error) {
 		MaxBodySize:  maxBodySize,
 	})
 
-	// LLM post-processing (BYO LLM for self-hosters)
-	llm := llmConfigFromEnv()
-	var postProcess func(context.Context, string, string, string) (string, string, error)
-	if llm.Enabled {
-		postProcess = func(ctx context.Context, transcript, contextJSON, intent string) (string, string, error) {
-			result, err := llm.process(ctx, transcript)
-			return result, "", err
-		}
-	}
-
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", gw.HealthHandler())
 	mux.HandleFunc("/v1/models", gw.ModelsHandler())
@@ -544,14 +533,25 @@ func buildMux() (http.Handler, string, error) {
 		handleTrial(w, r, trials, trialSecret, trialDuration)
 	})
 	mux.HandleFunc("/v1/audio/transcriptions", authMiddleware(
-		gw.TranscriptionHandlerWithPostProcess(postProcess), authEnabled, bundleID, trialSecret,
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = w.Write([]byte(`{"error":"streaming transcription required"}`))
+		}, authEnabled, bundleID, trialSecret,
 	))
 	mux.HandleFunc("/v1/audio/stream", authMiddleware(
-		gw.StreamingHandlerWithPostProcess(postProcess), authEnabled, bundleID, trialSecret,
+		gw.StreamingHandler(), authEnabled, bundleID, trialSecret,
 	))
 	mux.HandleFunc("/", gw.CatchAllHandler())
 
-	log.Printf("Diction Gateway starting on :%s (default_model=%s, auth=%v, trial=%v, llm=%v)", port, defaultModel, authEnabled, len(trialSecret) > 0, llm.Enabled)
+	log.Printf(
+		"Diction Gateway starting on :%s "+
+			"(default_model=%s, auth=%v, trial=%v, llm=false)",
+		port,
+		defaultModel,
+		authEnabled,
+		len(trialSecret) > 0,
+	)
 	return mux, port, nil
 }
 

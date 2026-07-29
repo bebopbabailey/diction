@@ -1,3 +1,10 @@
+> **Bebop streaming branch:** `bebop/streaming-v1` is the maintained source
+> for the Mini-hosted Diction → NVIDIA Riva → llama.cpp gateway. Its fixed
+> production contract and build instructions are documented in
+> [`gateway/livekit_adapter/README.md`](gateway/livekit_adapter/README.md).
+> The general upstream documentation below applies only where it does not
+> conflict with that streaming-only contract.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-light.png">

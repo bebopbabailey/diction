@@ -1,16 +1,12 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -25,6 +21,8 @@ const (
 	wsCloseTooLarge = 4003
 	wsCloseNoAudio  = 4004
 )
+
+var streamingAdapterURL = "ws://127.0.0.1:8091/v1/audio/stream"
 
 // errTypeSTTError mirrors ErrTypeSTTError in gateway/metrics.go. Kept as a
 // local constant because the ErrType* closed vocabulary lives in the private
@@ -114,57 +112,32 @@ func CloseWSWithTimeout(conn *websocket.Conn, code websocket.StatusCode, reason 
 //	Server → Client: text frame {"text":"transcribed text"}
 //	Server closes connection.
 func (g *Gateway) StreamingHandler() http.HandlerFunc {
-	return g.StreamingHandlerWithPostProcess(nil)
-}
-
-// StreamingHandlerWithPostProcess is like StreamingHandler but calls postProcess
-// on the transcript when ?enhance=true is requested. Pass nil for no post-processing.
-// postProcess receives (ctx, transcript, contextJSON, intent) and returns (resultText, mode, error).
-func (g *Gateway) StreamingHandlerWithPostProcess(postProcess func(context.Context, string, string, string) (string, string, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Resolve backend before upgrade — route to best model for the language.
-		// Auto-detect: when ?language=auto is present, route to a detect-capable
-		// model and instruct proxyToBackend to omit the language field upstream
-		// so native LID can run. Old clients send a concrete code and fall
-		// through to existing routing.
-		language := r.URL.Query().Get("language")
-		var (
-			model                 string
-			stripUpstreamLanguage bool
-			detectActive          = IsAutoDetect(language)
-			adResult              AutoDetectResult
+		adapterTarget := streamingAdapterURL
+		if r.URL.RawQuery != "" {
+			adapterTarget += "?" + r.URL.RawQuery
+		}
+		adapter, adapterResponse, err := websocket.Dial(
+			r.Context(),
+			adapterTarget,
+			nil,
 		)
-		if detectActive {
-			var adCtx AutoDetectContext
-			if g.DeviceHashFromContext != nil {
-				adCtx.DeviceHash = g.DeviceHashFromContext(r.Context())
-			}
-			if adCtx.DeviceHash != "" && g.profileStore != nil {
-				adCtx.Profile = g.profileStore.GetProfile(r.Context(), adCtx.DeviceHash)
-			}
-			adResult = g.ModelForAutoDetect(adCtx)
-			if adResult.Model != "" {
-				model = adResult.Model
-				stripUpstreamLanguage = adResult.UpstreamLanguage == ""
-			}
+		if adapterResponse != nil && adapterResponse.Body != nil {
+			_ = adapterResponse.Body.Close()
 		}
-		if model == "" {
-			model = g.ModelForLanguage(language)
-		}
-		target, backend := g.resolveBackend(model)
-		if target == nil || (!backend.SkipHealthCheck && !g.health.get(model)) {
-			http.Error(w, `{"error":"backend unavailable"}`, http.StatusServiceUnavailable)
+		if err != nil {
+			log.Printf("stream adapter dial: %v", err)
+			http.Error(
+				w,
+				`{"error":"streaming backend unavailable"}`,
+				http.StatusServiceUnavailable,
+			)
 			return
 		}
-		if g.fallbackModel != "" {
-			log.Printf("Route: language=%s detect=%v → model=%s",
-				language, detectActive, model)
-		}
-		w.Header().Set("X-Diction-Route-Lang", language)
-		w.Header().Set("X-Diction-Route-Model", model)
-		if detectActive {
-			w.Header().Set("X-Diction-Route-Detect", "true")
-		}
+		defer adapter.CloseNow()
+
+		w.Header().Set("X-Diction-Route-Lang", r.URL.Query().Get("language"))
+		w.Header().Set("X-Diction-Route-Model", "riva-streaming")
 
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			InsecureSkipVerify: true, // allow any origin for now
@@ -189,11 +162,8 @@ func (g *Gateway) StreamingHandlerWithPostProcess(postProcess func(context.Conte
 		ctx, cancel := context.WithTimeout(r.Context(), streamTimeout)
 		defer cancel()
 
-		// Collect PCM chunks; first text frame (if not a done/action) is context JSON
-		var pcmBuf bytes.Buffer
-		var contextJSON string
-		maxPCM := g.maxBodySize
-		contextRead := false
+		var audioBytes int64
+		doneReceived := false
 
 		idleTimeout := g.streamIdleTimeout
 		if idleTimeout <= 0 {
@@ -267,49 +237,38 @@ func (g *Gateway) StreamingHandlerWithPostProcess(postProcess func(context.Conte
 			}
 
 			if msgType == websocket.MessageBinary {
-				if int64(pcmBuf.Len())+int64(len(data)) > maxPCM {
+				audioBytes += int64(len(data))
+				if audioBytes > g.maxBodySize {
 					if OnRequestFailed != nil {
 						OnRequestFailed(ctx, errTypeSTTError)
 					}
 					CloseWSWithTimeout(conn, wsCloseTooLarge, "audio too large", 2*time.Second)
 					return
 				}
-				pcmBuf.Write(data)
-				contextRead = true // context frame must come before any audio
+				if err := adapter.Write(ctx, websocket.MessageBinary, data); err != nil {
+					log.Printf("stream adapter write: %v", err)
+					CloseWSWithTimeout(conn, wsCloseDown, "streaming backend unavailable", 2*time.Second)
+					return
+				}
 				continue
 			}
 
-			// Text message - check for done action or context
 			if msgType == websocket.MessageText {
 				var action streamAction
-				if err := json.Unmarshal(data, &action); err != nil {
-					// Not valid JSON action - treat as context if first text frame
-					if !contextRead {
-						contextJSON = string(data)
-						contextRead = true
-					}
-					continue
+				_ = json.Unmarshal(data, &action)
+				if err := adapter.Write(ctx, websocket.MessageText, data); err != nil {
+					log.Printf("stream adapter write: %v", err)
+					CloseWSWithTimeout(conn, wsCloseDown, "streaming backend unavailable", 2*time.Second)
+					return
 				}
 				if action.Action == "done" {
-					// Mid-stream language override is a re-routing hint for single-language
-					// clients. When auto-detect is active on this connection we've already
-					// committed to a detect-capable model, so honouring the hint would either
-					// re-introduce a wrong code or re-route to a non-detect model. Ignore it.
-					if action.Language != "" && !detectActive {
-						language = action.Language
-					}
+					doneReceived = true
 					break
-				}
-				// First text frame without action field is context JSON
-				if !contextRead && action.Action == "" {
-					contextJSON = string(data)
-					contextRead = true
-					continue
 				}
 			}
 		}
 
-		if pcmBuf.Len() == 0 {
+		if audioBytes == 0 {
 			if OnRequestFailed != nil {
 				OnRequestFailed(ctx, errTypeSTTError)
 			}
@@ -317,35 +276,21 @@ func (g *Gateway) StreamingHandlerWithPostProcess(postProcess func(context.Conte
 			return
 		}
 
-		// Wrap PCM in WAV header and POST to backend.
-		// canary_confident: inject known language code (e.g. "cs") for best accuracy.
-		// Other detect tiers: strip language so the model runs native auto-LID.
-		// Non-detect: pass through the client's language unchanged.
-		upstreamLanguage := language
-		if adResult.UpstreamLanguage != "" {
-			upstreamLanguage = adResult.UpstreamLanguage
-		} else if stripUpstreamLanguage {
-			upstreamLanguage = ""
+		if !doneReceived {
+			CloseWSWithTimeout(conn, wsCloseUnknown, "stream ended without done", 2*time.Second)
+			return
 		}
-		text, err := g.proxyToBackend(ctx, target, pcmBuf.Bytes(), backend, upstreamLanguage)
-		if err == nil && hasDegenerateRepetition(text) {
-			err = errSTTHallucination
-		}
+
+		msgType, result, err := adapter.Read(ctx)
 		if err != nil {
-			log.Printf("ws proxy: %v", err)
-			kind := "stt_backend_error"
-			hint := "backend transcription failed"
-			if errors.Is(err, errSTTHallucination) {
-				kind = "stt_hallucination"
-				hint = "backend returned repeated-token hallucination"
-			}
+			log.Printf("stream adapter result: %v", err)
 			if OnError != nil {
 				OnError(ctx, ErrorEvent{
 					Source:   "stt",
-					Kind:     kind,
+					Kind:     "stt_backend_error",
 					Endpoint: "/v1/audio/stream",
-					Provider: backend.Name,
-					Hint:     hint,
+					Provider: "livekit-nvidia-riva",
+					Hint:     "streaming backend transcription failed",
 				})
 			}
 			if OnRequestFailed != nil {
@@ -354,30 +299,15 @@ func (g *Gateway) StreamingHandlerWithPostProcess(postProcess func(context.Conte
 			CloseWSWithTimeout(conn, wsCloseFailed, "transcription failed", 2*time.Second)
 			return
 		}
-
-		// Apply post-processing if provided (e.g. ?enhance=true)
-		var mode string
-		if postProcess != nil && r.URL.Query().Get("enhance") == "true" && text != "" {
-			intent := r.URL.Query().Get("intent")
-			if resultText, resultMode, err := postProcess(ctx, text, contextJSON, intent); err == nil {
-				text = resultText
-				mode = resultMode
-			} else {
-				log.Printf("ws post-process: %v", err)
-				if OnError != nil {
-					OnError(ctx, ErrorEvent{
-						Source:     "stt",
-						Kind:       "stt_post_process",
-						Endpoint:   "/v1/audio/stream",
-						InputChars: len(text),
-						Hint:       "streaming post-process failed; returning raw",
-					})
-				}
-				// Do not call OnRequestFailed — raw transcript is still returned below.
-			}
+		if msgType != websocket.MessageText {
+			CloseWSWithTimeout(conn, wsCloseFailed, "invalid streaming backend response", 2*time.Second)
+			return
 		}
-
-		result, _ := json.Marshal(streamResult{Text: text, Mode: mode})
+		var response streamResult
+		if err := json.Unmarshal(result, &response); err != nil || response.Text == "" {
+			CloseWSWithTimeout(conn, wsCloseFailed, "invalid streaming backend response", 2*time.Second)
+			return
+		}
 		if err := conn.Write(ctx, websocket.MessageText, result); err != nil {
 			log.Printf("ws write result: %v", err)
 			if OnRequestFailed != nil {
@@ -388,70 +318,4 @@ func (g *Gateway) StreamingHandlerWithPostProcess(postProcess func(context.Conte
 
 		CloseWSWithTimeout(conn, websocket.StatusNormalClosure, "", 2*time.Second)
 	}
-}
-
-// proxyToBackend wraps raw PCM in a WAV and POSTs multipart to the whisper backend.
-func (g *Gateway) proxyToBackend(ctx context.Context, target *url.URL, pcm []byte, backend *Backend, language string) (string, error) {
-	// Build WAV
-	var wav bytes.Buffer
-	if err := WriteWAVHeader(&wav, len(pcm)); err != nil {
-		return "", fmt.Errorf("write wav header: %w", err)
-	}
-	wav.Write(pcm)
-
-	// Build multipart body
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-
-	filePart, err := writer.CreateFormFile("file", "audio.wav")
-	if err != nil {
-		return "", fmt.Errorf("create form file: %w", err)
-	}
-	if _, err := io.Copy(filePart, &wav); err != nil {
-		return "", fmt.Errorf("copy wav: %w", err)
-	}
-
-	if backend.ForwardModel != "" {
-		writer.WriteField("model", backend.ForwardModel)
-	}
-	if language != "" {
-		writer.WriteField("language", language)
-	}
-	writer.Close()
-
-	// POST to backend
-	transcriptionPath := "/v1/audio/transcriptions"
-	if backend.TargetPath != "" {
-		transcriptionPath = backend.TargetPath
-	}
-	backendURL := target.String() + transcriptionPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, backendURL, &body)
-	if err != nil {
-		return "", fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	if backend.AuthHeader != "" {
-		req.Header.Set("Authorization", backend.AuthHeader)
-	}
-
-	client := &http.Client{Timeout: 90 * time.Minute}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("backend request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return "", fmt.Errorf("backend returned %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var result struct {
-		Text string `json:"text"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("decode response: %w", err)
-	}
-
-	return result.Text, nil
 }
